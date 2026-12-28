@@ -125,7 +125,9 @@ class NetworkRecorder:
 
                 # Extract raw synapse data
                 if hasattr(synapse, "model_dump"):
-                    raw_synapse_data = synapse.model_dump()
+                    # The WebSocket adapter adds a non-JSON dendrite object.
+                    # Peer identity and address are already stored in separate columns.
+                    raw_synapse_data = synapse.model_dump(mode="json", exclude={"dendrite"})
                 elif hasattr(synapse, "__dict__"):
                     raw_synapse_data = vars(synapse)
 

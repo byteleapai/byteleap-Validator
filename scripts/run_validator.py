@@ -21,6 +21,7 @@ project_root = Path(__file__).parent.parent
 sys.path.insert(0, str(project_root))
 
 from neurons.shared.config.config_manager import ConfigManager
+from neurons.shared.bittensor_compat import supports_legacy_metagraph
 from neurons.validator.core.validator import Validator
 from neurons.validator.services.database_migrator import \
     migrate_to_head_if_needed
@@ -67,6 +68,7 @@ def create_parser() -> argparse.ArgumentParser:
         help="Skip automatic update check during startup",
     )
 
+    parser.add_argument("--auto-update", action="store_true", help="Opt in to GitHub release updates")
     return parser
 
 
@@ -349,6 +351,12 @@ async def main():
 
     # Load configuration
     config = load_config(args.config)
+    overrides = {
+        field: os.environ[name] for field, name in (
+            ("ws_url", "MESHHUB_WS_URL"), ("access_token", "MESHHUB_ACCESS_TOKEN")
+        ) if os.environ.get(name)
+    }
+    config.merge_overrides({"meshhub": overrides}, ["meshhub"])
 
     # Validate configuration
     if not validate_config(config):
@@ -380,8 +388,10 @@ async def main():
         bt.logging.info("✅ Config validation done (dry run)")
         return
 
-    # Perform startup update check (unless disabled)
-    if not args.no_auto_update:
+    if config.get("meshhub.access_token") == "REPLACE_WITH_MESHHUB_ACCESS_TOKEN":
+        raise SystemExit("Set MESHHUB_ACCESS_TOKEN or meshhub.access_token before startup")
+    # Local deployments opt in explicitly to GitHub updates.
+    if args.auto_update and not args.no_auto_update:
         bt.logging.info("🚀 Starting automatic update check")
         update_performed = await perform_startup_update_check()
 
@@ -392,7 +402,7 @@ async def main():
             # This line should never be reached due to os.execv in restart_validator_process()
             return
     else:
-        bt.logging.info("Automatic updates disabled via command line")
+        bt.logging.info("Automatic updates disabled")
 
     # Ensure database schema is up-to-date before service starts
     bt.logging.info("Ensuring database schema is current")
@@ -403,18 +413,20 @@ async def main():
 
     validator = None
     try:
-        # Create unified Bittensor config to avoid multiple internal loads
-        bt_config = bt.Config()
-        # Populate required fields from our ConfigManager
-        bt_config.netuid = config.get("netuid")
-        from munch import DefaultMunch
+        bt_config = None
+        if supports_legacy_metagraph():
+            # Create unified Bittensor config to avoid multiple internal loads
+            bt_config = bt.Config()
+            # Populate required fields from our ConfigManager
+            bt_config.netuid = config.get("netuid")
+            from munch import DefaultMunch
 
-        bt_config.wallet = DefaultMunch()
-        bt_config.wallet.name = config.get("wallet.name")
-        bt_config.wallet.hotkey = config.get("wallet.hotkey")
-        bt_config.wallet.path = config.get("wallet.path")
-        bt_config.subtensor = DefaultMunch()
-        bt_config.subtensor.network = config.get("subtensor.network")
+            bt_config.wallet = DefaultMunch()
+            bt_config.wallet.name = config.get("wallet.name")
+            bt_config.wallet.hotkey = config.get("wallet.hotkey")
+            bt_config.wallet.path = config.get("wallet.path")
+            bt_config.subtensor = DefaultMunch()
+            bt_config.subtensor.network = config.get("subtensor.network")
 
         # Create and start validator with shared bt_config
         validator = Validator(config, bt_config)

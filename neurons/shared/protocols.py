@@ -9,7 +9,6 @@ import time
 from enum import IntEnum
 from typing import Any, ClassVar, Dict, List, Literal, Optional, Type
 
-import bittensor as bt
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
@@ -169,6 +168,8 @@ class TaskRequest(StrictModel):
     """Task request (miner polls tasks)"""
 
     hotkey: str = Field(description="Miner hotkey address")
+    task_result: Optional[Dict[str, Any]] = None
+    task_receipt: Optional[Dict[str, Any]] = None
     request_type: Literal["challenge"] = Field(description="Request type: challenge")
     timestamp: float = Field(default_factory=time.time, description="Request timestamp")
     schema_version: int = Field(
@@ -179,7 +180,7 @@ class TaskRequest(StrictModel):
 class TaskResponse(StrictModel):
     """Task response (task returned by validator to miner)"""
 
-    task_type: Literal["compute_challenge_batch", "no_task"] = Field(
+    task_type: Literal["compute_challenge_batch", "mesh_task", "no_task"] = Field(
         description="Task type"
     )
     task_data: Optional[Dict[str, Any]] = Field(default=None, description="Task data")
@@ -191,7 +192,7 @@ class TaskResponse(StrictModel):
     )
 
 
-class EncryptedSynapse(bt.Synapse):
+class EncryptedSynapse(StrictModel):
     """Base class for encrypted synapse protocols with unified request/response fields"""
 
     request: Optional[str] = Field(
@@ -323,7 +324,7 @@ class SessionInitResponse(StrictModel):
         return self
 
 
-class SessionInitSynapse(bt.Synapse):
+class SessionInitSynapse(StrictModel):
     """Session initialization synapse (plaintext, relies on Bittensor signature)"""
 
     PROTOCOL_TYPE: ClassVar[str] = ProtocolTypes.SESSION_INIT
@@ -340,10 +341,10 @@ class SessionInitSynapse(bt.Synapse):
 class ProtocolRegistry:
     """Registry mapping PROTOCOL_TYPE strings to synapse classes."""
 
-    _registry: Dict[str, Type[bt.Synapse]] = {}
+    _registry: Dict[str, Type[StrictModel]] = {}
 
     @classmethod
-    def register(cls, synapse_cls: Type[bt.Synapse]) -> Type[bt.Synapse]:
+    def register(cls, synapse_cls: Type[StrictModel]) -> Type[StrictModel]:
         if not hasattr(synapse_cls, "PROTOCOL_TYPE"):
             raise ValueError("Synapse class missing PROTOCOL_TYPE")
         protocol_key = getattr(synapse_cls, "PROTOCOL_TYPE")
@@ -353,7 +354,7 @@ class ProtocolRegistry:
         return synapse_cls
 
     @classmethod
-    def get(cls, protocol_type: str) -> Type[bt.Synapse]:
+    def get(cls, protocol_type: str) -> Type[StrictModel]:
         return cls._registry[protocol_type]
 
     @classmethod

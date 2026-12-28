@@ -2,10 +2,12 @@ import asyncio
 import signal
 import sys
 import time
+from types import SimpleNamespace
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
 import bittensor as bt
+from neurons.shared.bittensor_compat import supports_legacy_metagraph
 
 from neurons.shared.crypto import CryptoManager
 from neurons.shared.protocols import EncryptedSynapse as BaseSynapse
@@ -23,6 +25,8 @@ from neurons.validator.services.processor_factory import \
     ValidatorProcessorFactory
 from neurons.validator.services.subtensor_access import SubtensorAccessGuard
 from neurons.validator.services.weight_manager import WeightManager
+from neurons.shared.http_transport import WebSocketServer, TransportMessage
+from neurons.shared.chain_adapter import ChainAdapter
 
 
 class Validator:
@@ -52,8 +56,18 @@ class Validator:
 
         self.config = config
 
-        # Initialize wallet using provided bt_config (single source of truth)
-        self.wallet = bt.Wallet(config=bt_config)
+        # Initialize wallet using the SDK 11 constructor when available.
+        if hasattr(bt, "Wallet"):
+            if bt_config is not None:
+                self.wallet = bt.Wallet(config=bt_config)
+            else:
+                self.wallet = bt.Wallet(
+                    name=self.config.get("wallet.name"),
+                    hotkey=self.config.get("wallet.hotkey"),
+                    path=self.config.get("wallet.path"),
+                )
+        else:
+            raise RuntimeError("Bittensor Wallet is unavailable")
         bt.logging.info(f"🚀 Wallet | name={self.wallet.name}")
         bt.logging.info(f"🔐 Hotkey | name={self.wallet.hotkey_str}")
 
@@ -61,19 +75,29 @@ class Validator:
         self.netuid = self.config.get_positive_number("netuid", int)
         self.port = self.config.get_positive_number("port", int)
 
-        # Initialize subtensor using provided bt_config
+        # SDK 11 exposes raw Subtensor transport instead of the legacy
+        # high-level Metagraph constructor.
         try:
-            self.subtensor = bt.Subtensor(config=bt_config)
+            network = self.config.get_non_empty_string("subtensor.network")
+            if supports_legacy_metagraph():
+                self.subtensor = bt.Subtensor(config=bt_config)
+                self.metagraph = bt.Metagraph(netuid=self.netuid, subtensor=self.subtensor)
+                self.chain_adapter = None
+            else:
+                endpoint = self.config.get_optional("subtensor.endpoint")
+                self.chain_adapter = ChainAdapter(network=network, endpoint=endpoint)
+                self.subtensor = self.chain_adapter.subtensor
+                self.metagraph = self.chain_adapter.metagraph_snapshot(self.netuid)
         except Exception as e:
             bt.logging.error(
-                f"❌ Subtensor init failed | network={self.config.get_non_empty_string('subtensor.network')} | error={e}"
+                f"❌ Subtensor init failed | network={network} | error={e}"
             )
             raise
 
         self.subtensor_guard = SubtensorAccessGuard(self.subtensor)
+        self.subtensor_guard.chain_adapter = getattr(self, "chain_adapter", None)
 
         # Initialize metagraph and cache service
-        self.metagraph = bt.Metagraph(netuid=self.netuid, subtensor=self.subtensor)
         self.metagraph_cache = MetagraphCache(
             self.subtensor_guard, self.netuid, self.metagraph, config
         )
@@ -120,15 +144,20 @@ class Validator:
         # Register communication processors
         self._register_processors()
 
-        # Axon server
-        external_ip = (
-            self.config.get_optional("external_ip")
-            or bt.utils.networking.get_external_ip()
-        )
-        self.axon = bt.Axon(wallet=self.wallet, port=self.port, ip=external_ip)
-
-        # Register forward functions
-        self._setup_axon_handlers()
+        # SDK 10 uses Axon. SDK 11 uses the project WebSocket transport.
+        self.axon = None
+        self.transport_server = None
+        if hasattr(bt, "Axon"):
+            external_ip = self.config.get_optional("external_ip")
+            if not external_ip and hasattr(getattr(bt, "utils", None), "networking"):
+                external_ip = bt.utils.networking.get_external_ip()
+            self.axon = bt.Axon(wallet=self.wallet, port=self.port, ip=external_ip)
+            self._setup_axon_handlers()
+        else:
+            bind_host = self.config.get_optional("transport.host") or "0.0.0.0"
+            self.transport_server = WebSocketServer(
+                bind_host, self.port, self._handle_transport_message, self.wallet.hotkey
+            )
         # Runtime state
         self.is_running = False
         self._shutdown_event = asyncio.Event()
@@ -267,13 +296,21 @@ class Validator:
         """Process decrypted task request data"""
         from neurons.shared.protocols import ErrorCodes, TaskResponse
 
-        bt.logging.info(
-            f"Task request received | peer={peer_hotkey} task=challenge_removed"
-        )
-        response = TaskResponse(
-            task_type="no_task",
-            task_data={"reason": "challenge_removed"},
-        )
+        request = request_data if isinstance(request_data, dict) else request_data.model_dump()
+        result = request.get("task_result")
+        task = None
+        if result:
+            await self.meshhub_client.forward_result(peer_hotkey, result)
+        elif request.get("schema_version", 1) >= 3:
+            receipt = request.get("task_receipt")
+            if receipt is not None:
+                confirmed = await self.meshhub_client.accept_receipt(peer_hotkey, receipt)
+                return TaskResponse(task_type="no_task", task_data=confirmed).model_dump(), ErrorCodes.SUCCESS
+            task = await asyncio.to_thread(self.meshhub_client.offer_task, peer_hotkey)
+        data = task
+        if not result and request.get("schema_version", 1) == 1:
+            data = {"reason": "challenge_removed"}
+        response = TaskResponse(task_type="mesh_task" if task else "no_task", task_data=data)
         return response.model_dump(), ErrorCodes.SUCCESS
 
     async def _process_enroll_token_request(
@@ -394,6 +431,29 @@ class Validator:
             blacklist_fn=self._blacklist_session_init,
         )
 
+    async def _handle_transport_message(self, message: TransportMessage) -> Dict[str, Any]:
+        """Adapt WebSocket messages to the existing communication processors."""
+        synapse_type = {
+            "HEARTBEAT_V1": HeartbeatSynapse,
+            "TASK_V1": TaskSynapse,
+            "SESSION_INIT_V1": SessionInitSynapse,
+            "GET_VMGW_ENROLL_TOKEN_V1": GetVmgwEnrollTokenSynapse,
+        }.get(message.protocol_type)
+        if synapse_type is None:
+            raise ValueError(f"Unknown protocol type: {message.protocol_type}")
+        synapse = synapse_type(**message.payload)
+        synapse.dendrite = SimpleNamespace(
+            hotkey=message.hotkey, ip=message.remote_ip, port=message.remote_port
+        )
+        denied, reason = self._is_authorized_hotkey(synapse)
+        if denied:
+            raise PermissionError(reason)
+        if message.protocol_type == "SESSION_INIT_V1":
+            response = await self.communicator.handle_session_init(synapse)
+        else:
+            response = await self.communicator.handle_synapse(synapse)
+        return {"response": getattr(response, "response", None)}
+
     def _is_authorized_hotkey(self, synapse) -> Tuple[bool, str]:
         try:
             peer_hotkey = (
@@ -410,8 +470,7 @@ class Validator:
             if not self.metagraph_cache.is_member(peer_hotkey):
                 return True, "hotkey_not_in_metagraph"
         except Exception:
-            # Fail safe by not blacklisting if cache access throws unexpectedly
-            return False, ""
+            return True, "metagraph_unavailable"
 
         return False, ""
 
@@ -487,13 +546,19 @@ class Validator:
 
             await self.data_cleanup_service.start()
 
-            self.axon.serve(netuid=self.netuid, subtensor=self.subtensor)
-            bt.logging.info(f"✅ Axon served | netuid={self.netuid}")
-
-            self.axon.start()
-            bt.logging.info(
-                f"✅ Axon online | addr={self.axon.ip}:{self.axon.port} started={self.axon.started}"
-            )
+            if self.axon is not None:
+                self.axon.serve(netuid=self.netuid, subtensor=self.subtensor)
+                bt.logging.info(f"✅ Axon served | netuid={self.netuid}")
+                self.axon.start()
+                bt.logging.info(
+                    f"✅ Axon online | addr={self.axon.ip}:{self.axon.port} started={self.axon.started}"
+                )
+            elif self.transport_server is not None:
+                await self.transport_server.start()
+                await self.subtensor_guard.run(lambda: self.chain_adapter.ensure_endpoint(
+                    self.wallet, self.metagraph, self.config.get_optional("external_ip"), self.port
+                ))
+                bt.logging.info(f"✅ WebSocket transport online | port={self.port}")
 
             await self.weight_manager.start()
 
@@ -505,7 +570,7 @@ class Validator:
 
         except Exception as e:
             bt.logging.error(f"Error starting validator: {e}")
-            await self.stop()
+            await self._graceful_shutdown()
             raise
 
     async def stop(self) -> None:
@@ -530,7 +595,10 @@ class Validator:
             except asyncio.CancelledError:
                 pass
 
-        self.axon.stop()
+        if self.axon is not None:
+            self.axon.stop()
+        if self.transport_server is not None:
+            await self.transport_server.stop()
         self.database_manager.close()
         self.is_running = False
         self._shutdown_event.set()
@@ -554,5 +622,6 @@ class Validator:
             bt.logging.info("Validator interrupt | stopping")
         except Exception as e:
             bt.logging.error(f"❌ Validator run error | error={e}")
+            raise
         finally:
             await self.stop()

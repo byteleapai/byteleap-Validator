@@ -9,17 +9,19 @@ Supports continuous loop scoring with configurable intervals.
 import asyncio
 import os
 import sys
+from pathlib import Path
 import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
-import bittensor as bt
-import numpy as np
-from bittensor.utils.weight_utils import (convert_weights_and_uids_for_emit,
-                                          process_weights_for_netuid)
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-# Add the project root to Python path
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import bittensor as bt
+from neurons.shared.bittensor_compat import supports_legacy_metagraph
+import numpy as np
+from neurons.shared.chain_adapter import ChainAdapter
+from neurons.shared.weight_utils import (convert_weights_and_uids_for_emit,
+                                          process_weights_for_netuid)
 
 
 class YumaConsensus:
@@ -354,11 +356,15 @@ class InteractiveWeightTool:
         bt.logging.info(
             f"🌐 Connecting to subtensor | network={network} netuid={netuid}"
         )
-        self.subtensor = bt.Subtensor(network=network)
+        self.subtensor = (bt.Subtensor(network=network) if supports_legacy_metagraph()
+                          else ChainAdapter(network=network))
 
         bt.logging.info(f"Loading metagraph | network={network} netuid={netuid}")
-        self.metagraph = bt.Metagraph(netuid=netuid, network=network)
-        self.metagraph.sync(subtensor=self.subtensor)
+        self.metagraph = (
+            self.subtensor.metagraph_snapshot(self.netuid)
+            if isinstance(self.subtensor, ChainAdapter)
+            else bt.Metagraph(netuid=self.netuid, subtensor=self.subtensor)
+        )
 
         self._subtensor_lock = (
             threading.Lock()
@@ -790,15 +796,22 @@ class InteractiveWeightTool:
                 f"🛰️ Updating axon | ip={ip} port={port} netuid={self.netuid}"
             )
 
-            # Set desired external address and push to chain
-            # Important: chain uses external_ip for on-chain endpoint, not bind ip.
-            # Passing external_ip ensures on-chain value matches provided ip (e.g., 0.0.0.0).
-            ax = bt.Axon(wallet=self.wallet, port=port, external_ip=ip)
+            def publish():
+                with self._subtensor_lock:
+                    if isinstance(self.subtensor, ChainAdapter):
+                        if ip in ("0.0.0.0", "::"):
+                            self.subtensor.subtensor.execute(
+                                bt.ResetAxon(netuid=self.netuid), self.wallet
+                            ).raise_for_failure()
+                        else:
+                            self.metagraph.sync()
+                            self.subtensor.ensure_endpoint(self.wallet, self.metagraph, ip, port)
+                        self.metagraph.sync()
+                    else:
+                        ax = bt.Axon(wallet=self.wallet, port=port, external_ip=ip)
+                        ax.serve(netuid=self.netuid, subtensor=self.subtensor)
 
-            loop = asyncio.get_event_loop()
-            await loop.run_in_executor(
-                None, lambda: ax.serve(netuid=self.netuid, subtensor=self.subtensor)
-            )
+            await asyncio.to_thread(publish)
 
             # Show result (metagraph refreshed by background sync)
             try:
@@ -814,7 +827,7 @@ class InteractiveWeightTool:
                     ep = self.metagraph.axons[uid]
                     ep_ip = getattr(ep, "ip", ip)
                     ep_port = getattr(ep, "port", port)
-                    print(f"✅ Axon updated on-chain → {ep_ip}:{ep_port} (uid {uid})")
+                    print(f"Current on-chain axon → {ep_ip}:{ep_port} (uid {uid})")
                 else:
                     print("✅ Axon update extrinsic submitted")
             except Exception:
@@ -2067,4 +2080,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if "-h" in sys.argv or "--help" in sys.argv:
+        print("Interactive weight tool. Run without arguments to select wallet and network.")
+    else:
+        main()

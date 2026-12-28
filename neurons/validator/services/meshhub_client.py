@@ -16,7 +16,7 @@ from sqlalchemy import tuple_
 
 from neurons.shared.config.config_manager import ConfigManager
 from neurons.shared.crypto import CryptoManager
-from neurons.validator.models.database import DatabaseManager
+from neurons.validator.models.database import DatabaseManager, MeshHubTask
 
 # Network/performance batching limits
 SCORE_REPORT_BATCH_SIZE = 50  # workerScores per SCORE_REPORT
@@ -133,7 +133,7 @@ class MeshHubClient:
         self._ws = None
         self._ws_lock = asyncio.Lock()
         self._send_lock = asyncio.Lock()
-        self._start_time_ms = int(asyncio.get_event_loop().time() * 1000)
+        self._start_time_ms = int(time.monotonic() * 1000)
         # Wall-clock startup time (UTC, naive) for DB window filtering
         try:
             self._start_time_utc = datetime.utcnow()
@@ -150,7 +150,7 @@ class MeshHubClient:
         self._worker_hw_hash: Dict[str, str] = {}
         # Last successful resource report time (UTC)
         self._last_resource_report_utc: Optional[datetime] = None
-        # Whether we have sent an initial full snapshot in this process
+        # Whether we have sent an initial full snapshot on this connection
         self._initial_resource_full_sent: bool = False
 
     def _now_ms(self) -> int:
@@ -221,14 +221,8 @@ class MeshHubClient:
             pass
 
         if self._task and not self._task.done():
-            try:
-                await asyncio.wait_for(self._task, timeout=3.0)
-            except (asyncio.TimeoutError, asyncio.CancelledError):
-                try:
-                    self._task.cancel()
-                    await self._task
-                except Exception:
-                    pass
+            self._task.cancel()
+            await asyncio.gather(self._task, return_exceptions=True)
 
         bt.logging.info("MeshHub client stopped")
 
@@ -242,13 +236,19 @@ class MeshHubClient:
                 ) as ws:
                     async with self._ws_lock:
                         self._ws = ws
-                    await self._handshake(ws)
+                    await asyncio.wait_for(self._handshake(ws), timeout=12)
                     await self._recv_loop(ws)
             except Exception as e:
                 bt.logging.error(f"❌ MeshHub connection error | error={e}")
             finally:
                 async with self._ws_lock:
                     self._ws = None
+                    self.session = None
+                async with self._enroll_token_lock:
+                    self._enroll_token_cache = {
+                        hotkey: entry for hotkey, entry in self._enroll_token_cache.items()
+                        if not entry.pending
+                    }
 
             if self._stop.is_set():
                 break
@@ -259,7 +259,7 @@ class MeshHubClient:
 
         try:
             async with websockets.connect(self.ws_url, max_size=10 * 1024 * 1024) as ws:
-                await self._handshake(ws)
+                await asyncio.wait_for(self._handshake(ws), timeout=12)
         except SystemExit:
             raise
         except Exception as e:
@@ -323,6 +323,7 @@ class MeshHubClient:
             peer_hotkey=server_hotkey,
         )
 
+        self._initial_resource_full_sent = False
         self.session = _SessionState(
             session_id=session_id,
             k_cs=k_cs,
@@ -353,6 +354,12 @@ class MeshHubClient:
                     bt.logging.error("❌ MeshHub auth invalid during session; retrying")
                     self.session = None
                     raise RuntimeError("meshhub_auth_invalid")
+                error = data.get("error")
+                if code == 4000 and isinstance(error, str) and (
+                    error == "Failed to process resource upload"
+                    or error.startswith("Invalid resource payload:")
+                ):
+                    raise ConnectionError(f"MeshHub rejected resource report: {error}")
                 bt.logging.warning(f"⚠️ MeshHub error | code={code}")
                 continue
             if msg_type in ("MESH_SESSION_INIT_V1", "MESH_SESSION_INIT_RESPONSE_V1"):
@@ -360,13 +367,15 @@ class MeshHubClient:
                 continue
 
             decrypted = self._decrypt_inbound(msg)
-            if not decrypted:
+            if decrypted is None:
                 continue
             dtype = msg_type
             data = decrypted
 
             if dtype == "MESH_LEASE_PUBLISH_V1":
-                await self._handle_lease_publish(data)
+                accepted = await self._handle_lease_publish(data)
+                if msg.get("messageId"):
+                    await self._send_ack(ws, msg["messageId"], dtype, "accepted" if accepted else "rejected")
             elif dtype == "MESH_CONFIG_UPDATE_V1":
                 await self._handle_config_update(ws, msg, data)
             elif dtype == "MESH_TASK_PUBLISH_V1":
@@ -406,31 +415,28 @@ class MeshHubClient:
             bt.logging.error(f"❌ MeshHub decrypt error | error={e}")
             return None
 
-    async def _handle_lease_publish(self, data: Dict[str, Any]) -> None:
-        scores = data.get("workerScores") or []
+    async def _handle_lease_publish(self, data: Dict[str, Any]) -> bool:
+        scores = data.get("workerScores")
+        stats = data.get("globalStats")
+        if not isinstance(scores, list) or (stats is not None and not isinstance(stats, dict)):
+            return False
+        full = stats is not None and "totalWorkers" in stats
+        if full and (type(stats["totalWorkers"]) is not int or stats["totalWorkers"] != len(scores)):
+            return False
         try:
-            with self.db.get_session() as session:
-                updated, changes = self.db.apply_meshhub_lease_scores(session, scores)
+            updated = await asyncio.to_thread(self._apply_lease_scores, scores, full)
+            bt.logging.info(f"Lease sync | updated={updated}")
+            return True
+        except ValueError as exc:
+            bt.logging.warning(f"Rejected lease snapshot: {exc}")
+            return False
+        except Exception as exc:
+            raise ConnectionError("Lease persistence failed") from exc
 
-                if changes:
-
-                    def _fmt(v: Any) -> str:
-                        try:
-                            return f"{float(v):.4f}"
-                        except Exception:
-                            return str(v)
-
-                    change_str = ",".join(
-                        f"{c.get('workerKey')} {_fmt(c.get('from'))}->{_fmt(c.get('to'))}"
-                        for c in changes
-                    )
-                    bt.logging.info(
-                        f"✅ Lease sync | updated={updated} changes=[{change_str}]"
-                    )
-                else:
-                    bt.logging.info(f"✅ Lease sync | updated={updated}")
-        except Exception as e:
-            bt.logging.error(f"❌ Lease sync failed | error={e}")
+    def _apply_lease_scores(self, scores: List[Dict[str, Any]], full: bool) -> int:
+        with self.db.get_session() as session:
+            updated, _ = self.db.apply_meshhub_lease_scores(session, scores, full=full)
+            return updated
 
     async def _handle_config_update(
         self, ws, msg: Dict[str, Any], data: Dict[str, Any]
@@ -551,53 +557,116 @@ class MeshHubClient:
         self, ws, msg: Dict[str, Any], data: Dict[str, Any]
     ) -> None:
 
-        task_key = data.get("taskKey")
-        worker_key = data.get("workerKey")
-        task_type = (data.get("taskType") or "vm_creation").strip()
-        task_payload = data.get("payload") or {}
-        priority = int(data.get("priority") or 0)
-        ttl_ms = data.get("ttl")
-
-        hotkey = None
-        worker_id = None
-        if isinstance(worker_key, str) and ":" in worker_key:
-            hotkey, worker_id = worker_key.split(":", 1)
-
-        expires_at = None
-        if ttl_ms and isinstance(ttl_ms, int) and ttl_ms > 0:
-            from datetime import datetime, timedelta
-
-            expires_at = datetime.utcnow() + timedelta(milliseconds=ttl_ms)
-
-        if not task_key:
-            bt.logging.error("❌ Mesh task missing taskKey; ignored")
-            return
-
+        key = data.get("taskKey")
         try:
-            with self.db.get_session() as session:
-                self.db.record_meshhub_task(
-                    session=session,
-                    task_id=task_key,
-                    task_type=task_type,
-                    task_config=task_payload,
-                    priority=priority,
-                    worker_id=worker_id,
-                    hotkey=hotkey,
-                    expires_at=expires_at,
-                    status="pending",
-                )
-            bt.logging.info(f"✅ Mesh task stored | id={task_key} type={task_type}")
-        except Exception as e:
-            bt.logging.error(f"❌ Store mesh task failed | id={task_key} error={e}")
+            await asyncio.to_thread(self._store_task, data)
+        except Exception as exc:
+            bt.logging.warning(f"Task persistence failed: {exc}")
+            await self._send_ack(ws, msg["messageId"], msg["type"], "rejected")
+            if key:
+                await self._send_encrypted(ws, "MESH_TASK_UPDATE_V1", {
+                    "taskKey": key, "status": "FAILED", "errorMessage": "invalid or unavailable task",
+                    "attempt": data.get("attempt", 0),
+                })
+            return
+        await self._send_ack(ws, msg["messageId"], msg["type"])
 
-        ack_id = msg.get("messageId")
-        if ack_id:
-            await self._send_ack(
-                ws,
-                message_id=ack_id,
-                message_type="MESH_TASK_PUBLISH_V1",
-                status="accepted",
+    def _store_task(self, data):
+        hotkey, worker = data["workerKey"].split(":", 1)
+        ttl = data.get("ttl")
+        if not hotkey or not worker or not data["taskKey"] or (ttl is not None and ttl <= 0):
+            raise ValueError("Invalid worker or expired task")
+        with self.db.get_session() as db:
+            task = db.query(MeshHubTask).filter_by(task_id=data["taskKey"]).first()
+            if task and task.task_config.get("attempt", 0) >= data.get("attempt", 0):
+                return
+            if not task:
+                task = MeshHubTask(task_id=data["taskKey"])
+                db.add(task)
+            task.task_config = data
+            task.hotkey, task.worker_id = hotkey, worker
+            task.task_type = data["taskType"]
+            task.priority = data.get("priority", 0)
+            task.expires_at = datetime.utcnow() + timedelta(milliseconds=ttl) if ttl else None
+            task.status = "pending"
+            task.sent_at = task.completed_at = task.deleted_at = None
+            db.commit()
+
+    def offer_task(self, peer):
+        # Polling is read-only. A dropped response must leave the task available.
+        with self.db.get_session() as db:
+            task = db.query(MeshHubTask).filter(
+                MeshHubTask.hotkey == peer, MeshHubTask.deleted_at.is_(None),
+                MeshHubTask.status == "pending",
+                (MeshHubTask.expires_at.is_(None)) | (MeshHubTask.expires_at > datetime.utcnow()),
+            ).order_by(MeshHubTask.priority.desc(), MeshHubTask.id).first()
+            if task:
+                return {**task.task_config, "receiptRequired": True}
+
+    async def accept_receipt(self, peer, receipt):
+        confirmation = await asyncio.to_thread(self.confirm_task, peer, receipt)
+        if confirmation:
+            await self._send_encrypted_ws("MESH_TASK_UPDATE_V1", {
+                "taskKey": receipt["taskKey"], "attempt": receipt["attempt"], "status": "IN_PROGRESS",
+            })
+        return confirmation
+
+    def confirm_task(self, peer, receipt):
+        # Only the winning Miner job may replay its confirmation after a lost reply.
+        claim = receipt.get("claimId")
+        if not isinstance(claim, str) or not claim or len(claim) > 64:
+            return None
+        with self.db.get_session() as db:
+            query = db.query(MeshHubTask).filter_by(
+                hotkey=peer, task_id=receipt.get("taskKey"), deleted_at=None,
             )
+            task = query.with_for_update().first()
+            now = datetime.utcnow()
+            if (not task or task.task_config.get("attempt", 0) != receipt.get("attempt")
+                    or (task.expires_at and task.expires_at <= now)):
+                return None
+            # Replaying a receipt must not restart the Miner's five-minute default timer.
+            deadline = task.expires_at or (task.sent_at or now) + timedelta(minutes=5)
+            if deadline <= now:
+                return None
+            ttl = max(1, int((deadline - now).total_seconds() * 1000))
+            if task.status == "pending":
+                if not query.filter_by(status="pending", updated_at=task.updated_at).update({
+                    "status": "sent", "sent_at": now,
+                    "task_config": {**task.task_config, "claimId": claim},
+                }, synchronize_session=False):
+                    return None
+                db.commit()
+            elif task.status != "sent" or task.task_config.get("claimId") != claim:
+                return None
+            return {"claimId": claim, "ttl": ttl}
+
+    def _record_result(self, peer, result):
+        with self.db.get_session() as db:
+            task = db.query(MeshHubTask).filter_by(
+                task_id=result["taskKey"], hotkey=peer, worker_id=result["workerId"],
+                deleted_at=None,
+            ).with_for_update().first()
+            if (not task or task.task_config.get("attempt", 0) != result["attempt"]
+                    or task.task_config.get("claimId") != result.get("claimId")):
+                raise ValueError("Task assignment mismatch")
+            if task.status == "sent":
+                if task.expires_at and task.expires_at <= datetime.utcnow():
+                    raise ValueError("Expired task")
+                update = {
+                    "taskKey": task.task_id, "attempt": result["attempt"],
+                    "status": "COMPLETED" if result.get("success") is True else "FAILED",
+                    "result": result.get("result") or {}, "errorMessage": result.get("error"),
+                }
+                task.task_config = {**task.task_config, "update": update}
+                task.status = "completed" if result.get("success") is True else "failed"
+                task.completed_at = datetime.utcnow()
+                db.commit()
+            return task.task_config["update"]
+
+    async def forward_result(self, peer, result):
+        update = await asyncio.to_thread(self._record_result, peer, result)
+        await self._send_encrypted_ws("MESH_TASK_UPDATE_V1", update)
 
     async def _send_ack(
         self,
@@ -616,31 +685,33 @@ class MeshHubClient:
         await self._send_encrypted(ws, "MESH_ACK_V1", ack)
 
     async def _send_encrypted(self, ws, msg_type: str, data: Dict[str, Any]) -> None:
-        if not self.session:
-            return
+        session = self.session
+        if session is None:
+            raise ConnectionError("MeshHub session unavailable")
 
-        try:
-            async with self._send_lock:
-                self.session.seq_out += 1
-                package_json = self.crypto.encrypt_with_session(
-                    plaintext=data,
-                    session_id=self.session.session_id,
-                    session_key=self.session.k_cs,
-                    seq=self.session.seq_out,
-                    sender_hotkey=self.wallet.hotkey.ss58_address,
-                    recipient_hotkey=self.session.server_hotkey,
-                    synapse_type=msg_type,
-                )
-                package = json.loads(package_json)
-                encrypted_payload = {
-                    "version": package.get("ver"),
-                    "sessionId": package.get("session_id"),
-                    "sequence": package.get("seq"),
-                    "ciphertext": package.get("ciphertext"),
-                    "sender": package.get("sender"),
-                    "recipient": package.get("recipient"),
-                    "messageType": package.get("synapse_type"),
-                }
+        async with self._send_lock:
+            if session is not self.session or ws is not self._ws:
+                raise ConnectionError("MeshHub connection changed")
+            session.seq_out += 1
+            package_json = self.crypto.encrypt_with_session(
+                plaintext=data,
+                session_id=session.session_id,
+                session_key=session.k_cs,
+                seq=session.seq_out,
+                sender_hotkey=self.wallet.hotkey.ss58_address,
+                recipient_hotkey=session.server_hotkey,
+                synapse_type=msg_type,
+            )
+            package = json.loads(package_json)
+            encrypted_payload = {
+                "version": package.get("ver"),
+                "sessionId": package.get("session_id"),
+                "sequence": package.get("seq"),
+                "ciphertext": package.get("ciphertext"),
+                "sender": package.get("sender"),
+                "recipient": package.get("recipient"),
+                "messageType": package.get("synapse_type"),
+            }
 
             message = {
                 "type": msg_type,
@@ -648,23 +719,19 @@ class MeshHubClient:
                 "encrypted": encrypted_payload,
             }
             await ws.send(json.dumps(message))
-        except Exception as e:
-            bt.logging.error(
-                f"❌ MeshHub encrypt/send failed | type={msg_type} error={e}"
-            )
 
     async def _send_encrypted_ws(self, msg_type: str, data: Dict[str, Any]) -> None:
         async with self._ws_lock:
             ws = self._ws
         if ws is None:
-            return
+            raise ConnectionError("MeshHub socket unavailable")
         await self._send_encrypted(ws, msg_type, data)
 
     async def _heartbeat_loop(self) -> None:
         while not self._stop.is_set():
             try:
                 if self.session:
-                    payload = self._build_heartbeat_payload()
+                    payload = await asyncio.to_thread(self._build_heartbeat_payload)
                     await self._send_encrypted_ws("MESH_HEARTBEAT_V1", payload)
             except Exception:
                 pass
@@ -674,10 +741,11 @@ class MeshHubClient:
         while not self._stop.is_set():
             try:
                 if self.session:
-                    # Full on first run, then delta
+                    session = self.session
+                    # Full on each new connection, then delta.
                     full_mode = not self._initial_resource_full_sent
-                    payload, changed, pending_updates = self._build_resource_report(
-                        full=full_mode
+                    payload, _, pending_updates = await asyncio.to_thread(
+                        self._build_resource_report, full=full_mode
                     )
                     if payload:
                         miners = payload.get("miners") or []
@@ -691,10 +759,14 @@ class MeshHubClient:
                                 batched_payload = {"miners": miners_batch, "mode": mode}
                                 if since_iso:
                                     batched_payload["since"] = since_iso
+                                if session is not self.session:
+                                    raise ConnectionError("MeshHub session changed during resource report")
                                 await self._send_encrypted_ws(
                                     "MESH_RESOURCE_REPORT_V1", batched_payload
                                 )
-                        # Apply pending worker hash updates after send attempt
+                        if session is not self.session:
+                            raise ConnectionError("MeshHub session changed during resource report")
+                        # Apply pending worker hash updates after all batches are sent.
                         try:
                             for wk_key, h in (
                                 pending_updates.get("workers") or {}
@@ -706,15 +778,15 @@ class MeshHubClient:
                         except Exception:
                             pass
 
-                        # Mark full sent and update watermark after send attempt
+                        # Mark full sent and update the watermark.
                         if full_mode:
                             self._initial_resource_full_sent = True
                         try:
                             self._last_resource_report_utc = datetime.utcnow()
                         except Exception:
                             self._last_resource_report_utc = None
-            except Exception:
-                pass
+            except Exception as exc:
+                bt.logging.warning(f"MeshHub resource report failed | error={exc}")
             await asyncio.sleep(max(5, self.resource_report_interval))
 
     def _chunk_miners_by_workers(
@@ -723,7 +795,7 @@ class MeshHubClient:
         """Split miners array into batches with at most max_workers workers total per batch.
 
         Each batch contains miner entries with a subset of their workers.
-        Miners without workers are omitted to reduce bandwidth.
+        Preserve status changes even when no worker data changed.
         """
         batches: List[List[Dict[str, Any]]] = []
         current_batch: List[Dict[str, Any]] = []
@@ -732,6 +804,7 @@ class MeshHubClient:
         for miner in miners:
             workers = list(miner.get("workers") or [])
             if not workers:
+                current_batch.append(miner)
                 continue
 
             i = 0
@@ -761,7 +834,7 @@ class MeshHubClient:
         return batches
 
     def _build_heartbeat_payload(self) -> Dict[str, Any]:
-        now_ms = int(asyncio.get_event_loop().time() * 1000)
+        now_ms = int(time.monotonic() * 1000)
         uptime_ms = max(0, now_ms - self._start_time_ms)
 
         active_miners = 0
@@ -940,6 +1013,7 @@ class MeshHubClient:
     def _build_worker_hashes(self, worker_payload: Dict[str, Any]) -> Dict[str, str]:
         # Build separate hashes for state and hardware
         state_basis = {
+            "lastSeenAt": worker_payload.get("lastSeenAt"),
             "workerName": worker_payload.get("workerName"),
             "status": worker_payload.get("status"),
             "version": worker_payload.get("version"),
@@ -1209,7 +1283,7 @@ class MeshHubClient:
             )
             async with self._enroll_token_lock:
                 current = self._enroll_token_cache.get(hotkey)
-                if current and current.pending:
+                if current is pending_entry:
                     self._enroll_token_cache.pop(hotkey, None)
             return "unavailable", None
 
@@ -1237,7 +1311,7 @@ class MeshHubClient:
             )
             async with self._enroll_token_lock:
                 current = self._enroll_token_cache.get(hotkey)
-                if current and current.pending:
+                if current is pending_entry:
                     self._enroll_token_cache.pop(hotkey, None)
             return
 
@@ -1249,7 +1323,7 @@ class MeshHubClient:
             )
             async with self._enroll_token_lock:
                 current = self._enroll_token_cache.get(hotkey)
-                if current and current.pending:
+                if current is pending_entry:
                     self._enroll_token_cache.pop(hotkey, None)
             return
 

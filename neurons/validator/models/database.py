@@ -3,6 +3,7 @@ Database Model Definition
 Define PostgreSQL database models for storing miner information
 """
 
+import math
 import time
 from collections import defaultdict
 from datetime import datetime, timedelta
@@ -10,7 +11,7 @@ from typing import Any, Dict, List, Optional, Set
 
 import bittensor as bt
 from sqlalchemy import (JSON, Boolean, Column, DateTime, Float, ForeignKey,
-                        Index, Integer, String, Text, create_engine, or_, text)
+                        Index, Integer, String, Text, create_engine, or_, text, tuple_)
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import Session, relationship, sessionmaker
@@ -846,6 +847,7 @@ class DatabaseManager:
         calculation_remark: str = None,
         apply_remark: str = None,
         is_applied: bool = False,
+        batch_miner: Optional[MinerInfo] = None,
     ) -> NetworkWeight:
         """Record weight update"""
         weight_record = NetworkWeight(
@@ -860,45 +862,46 @@ class DatabaseManager:
         )
 
         session.add(weight_record)
-        session.commit()
-        session.refresh(weight_record)
-
-        # Update miner weight information
-        miner = (
-            session.query(MinerInfo)
-            .filter(MinerInfo.hotkey == hotkey, MinerInfo.deleted_at.is_(None))
-            .first()
-        )
+        miner = batch_miner
+        if miner is None:
+            miner = session.query(MinerInfo).filter(
+                MinerInfo.hotkey == hotkey, MinerInfo.deleted_at.is_(None)
+            ).first()
         if miner:
             miner.current_weight = weight_value
             miner.last_weight_update = datetime.utcnow()
             miner.updated_at = datetime.utcnow()
+        if batch_miner is None:
             session.commit()
+            session.refresh(weight_record)
 
         return weight_record
 
     def mark_weight_applied(
         self, session: Session, weight_record_id: int, apply_remark: str = None
     ) -> bool:
-        """Mark a weight record as applied to the network"""
-        weight_record = (
+        """Mark one weight record as applied to the network."""
+        return bool(self.mark_weights_applied(session, [weight_record_id], apply_remark))
+
+    def mark_weights_applied(
+        self, session: Session, weight_record_ids: List[int], apply_remark: str = None
+    ) -> int:
+        """Persist the result for a submitted batch in one transaction."""
+        now = datetime.utcnow()
+        values = {
+            NetworkWeight.is_applied: True,
+            NetworkWeight.applied_at: now,
+            NetworkWeight.updated_at: now,
+        }
+        if apply_remark:
+            values[NetworkWeight.apply_remark] = apply_remark
+        count = (
             session.query(NetworkWeight)
-            .filter(
-                NetworkWeight.id == weight_record_id, NetworkWeight.deleted_at.is_(None)
-            )
-            .first()
+            .filter(NetworkWeight.id.in_(weight_record_ids), NetworkWeight.deleted_at.is_(None))
+            .update(values, synchronize_session="fetch")
         )
-
-        if weight_record:
-            weight_record.is_applied = True
-            weight_record.applied_at = datetime.utcnow()
-            if apply_remark:
-                weight_record.apply_remark = apply_remark
-            weight_record.updated_at = datetime.utcnow()
-            session.commit()
-            return True
-
-        return False
+        session.commit()
+        return count
 
     def log_network_request(
         self,
@@ -1624,67 +1627,49 @@ class DatabaseManager:
         return entity
 
     def apply_meshhub_lease_scores(
-        self, session: Session, worker_scores: "List[Dict[str, Any]]"
+        self, session: Session, worker_scores: List[Dict[str, Any]], *, full: bool = False
     ) -> tuple:
-        """Apply MeshHub lease score broadcast to local worker_info table.
-
-        Expects items with keys: workerKey ("<hotkey>:<worker_id>") and score (float-like).
-        Returns (updated_count, changes) where changes is a list of {workerKey, from, to} for actual modifications.
-        """
-        if not worker_scores:
-            return 0, []
-
-        updated = 0
-        changes: list = []
-        now = datetime.utcnow()
-
+        """Apply scores and clear omitted scores only for a valid full snapshot."""
+        scores = {}
         for item in worker_scores:
             try:
-                worker_key = item.get("workerKey")
-                score_val = item.get("score")
-                if worker_key is None or score_val is None:
-                    continue
-                try:
-                    score = float(score_val)
-                except Exception:
-                    continue
+                hotkey, worker_id = item["workerKey"].split(":", 1)
+                if isinstance(item["score"], bool):
+                    raise ValueError
+                score = float(item["score"])
+            except (AttributeError, KeyError, TypeError, ValueError, OverflowError) as exc:
+                raise ValueError("Invalid worker score") from exc
+            if (not hotkey.strip() or not worker_id.strip() or not math.isfinite(score)
+                    or score < 0 or (hotkey, worker_id) in scores):
+                raise ValueError("Invalid or duplicate worker score")
+            scores[hotkey, worker_id] = score
 
-                if ":" not in worker_key:
-                    continue
-                hotkey, worker_id = worker_key.split(":", 1)
+        workers = session.query(WorkerInfo).filter(WorkerInfo.deleted_at.is_(None))
+        keys = list(scores)
+        selected = []
+        # Bound the number of parameters per query on both PostgreSQL and SQLite.
+        for start in range(0, len(keys), 400):
+            selected.extend(workers.filter(
+                tuple_(WorkerInfo.hotkey, WorkerInfo.worker_id).in_(keys[start:start + 400])
+            ).all())
+        if full:
+            selected.extend(
+                worker for worker in workers.filter(WorkerInfo.lease_score != 0).all()
+                if (worker.hotkey, worker.worker_id) not in scores
+            )
 
-                worker: WorkerInfo = (
-                    session.query(WorkerInfo)
-                    .filter(
-                        WorkerInfo.hotkey == hotkey,
-                        WorkerInfo.worker_id == worker_id,
-                        WorkerInfo.deleted_at.is_(None),
-                    )
-                    .first()
-                )
-                if not worker:
-                    # If worker not present yet, skip silently; it may be discovered later.
-                    continue
+        now = datetime.utcnow()
+        changes = []
+        for worker in selected:
+            hotkey, worker_id = worker.hotkey, worker.worker_id
+            score = scores.get((hotkey, worker_id), 0.0)
+            old = worker.lease_score or 0.0
+            if old != score:
+                worker.lease_score = score
+                worker.lease_updated_at = now
+                worker.updated_at = now
+                changes.append({"workerKey": f"{hotkey}:{worker_id}", "from": old, "to": score})
 
-                old = worker.lease_score if worker.lease_score is not None else 0.0
-                # Only record change if value differs meaningfully
-                if abs((score if score is not None else 0.0) - old) > 1e-12:
-                    worker.lease_score = score
-                    worker.lease_updated_at = now
-                    worker.updated_at = now
-                    updated += 1
-                    changes.append(
-                        {
-                            "workerKey": worker_key,
-                            "from": float(old),
-                            "to": float(score),
-                        }
-                    )
-            except Exception:
-                # Keep updating others even if one fails
-                continue
-
-        if updated:
+        if changes:
             session.commit()
-
-        return updated, changes
+        return len(changes), changes

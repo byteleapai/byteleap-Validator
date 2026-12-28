@@ -145,3 +145,23 @@ systemctl restart postgresql
 ## License
 
 MIT License - see the [LICENSE](LICENSE) file for details.
+
+### SDK 11.3.8 RPC verification
+
+Run a read-only Subnet 128 check against Finney:
+
+```bash
+python scripts/check_rpc.py --network finney
+```
+
+For a local node, provide its WebSocket endpoint:
+
+```bash
+python scripts/check_rpc.py --network local --endpoint ws://127.0.0.1:9944 --netuid 128
+```
+
+### MeshHub connection and updates
+
+Set `MESHHUB_WS_URL` and `MESHHUB_ACCESS_TOKEN` to override the YAML endpoint and validator token. The example uses a local MeshHub. The validator accepts task polls from the assigned miner and persists each dispatch attempt before acknowledging it. GitHub updates require `--auto-update`. Keep that option disabled for Gitea deployments.
+
+Upgrade Miners before Validators. New VM tasks require schema version 3. Polls only read pending offers. The first valid receipt reserves the attempt and starts execution. Repeating that receipt recovers the same confirmation. Results for tasks already sent to older Miners remain supported.

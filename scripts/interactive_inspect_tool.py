@@ -18,10 +18,16 @@ from __future__ import annotations
 
 import argparse
 import sys
+from pathlib import Path
 import time
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
 import bittensor as bt
+
+from neurons.shared.bittensor_compat import supports_legacy_metagraph
+from neurons.shared.chain_adapter import ChainAdapter
 
 # ---------- Helpers ----------
 
@@ -112,6 +118,9 @@ def _resolve_validator_uid(mg: Any, query: str) -> Optional[int]:
 
 def load_metagraph(network: str, netuid: int) -> Tuple[Any, Any]:
     bt.logging.info(f"Connect | network={network} netuid={netuid}")
+    if not supports_legacy_metagraph():
+        adapter = ChainAdapter(network=network)
+        return adapter, adapter.metagraph_snapshot(netuid)
     subtensor = bt.Subtensor(network=network)
     mg = bt.Metagraph(netuid=netuid, subtensor=subtensor)
     # Ensure synced to latest

@@ -2,14 +2,15 @@
 
 import asyncio
 import json
+import math
 import time
 from collections import defaultdict
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 
 import bittensor as bt
 import numpy as np
-from bittensor.utils.weight_utils import convert_weights_and_uids_for_emit
+from neurons.shared.weight_utils import convert_weights_and_uids_for_emit
 from sqlalchemy import func
 
 from neurons.shared.config.config_manager import ConfigManager
@@ -139,7 +140,7 @@ class WeightManager:
                 if should_submit:
                     bt.logging.info("🚀 Weight submission condition met")
 
-                    miners_to_submit = self._get_miners_for_submission()
+                    miners_to_submit = await asyncio.to_thread(self._get_miners_for_submission)
 
                     if miners_to_submit:
                         bt.logging.info(
@@ -169,16 +170,16 @@ class WeightManager:
 
     async def _get_current_block(self) -> int:
         """Get current block number from subtensor."""
-        return await self._subtensor_guard.run(
-            lambda: self.subtensor.get_current_block()
-        )
+        adapter = getattr(self._subtensor_guard, "chain_adapter", None)
+        if adapter is not None:
+            return await self._subtensor_guard.run(lambda: self.subtensor.block)
+        return await self._subtensor_guard.run(self.subtensor.get_current_block)
 
     async def get_last_update_blocks(self) -> int:
         """Get blocks since last weight update for this validator from chain."""
         try:
 
             def _get_validator_info():
-                current_block = self.subtensor.get_current_block()
                 validator_hotkey = self.wallet.hotkey.ss58_address
 
                 if validator_hotkey in self.metagraph.hotkeys:
@@ -188,14 +189,8 @@ class WeightManager:
                         f"Validator {validator_hotkey} not found in metagraph"
                     )
 
-                last_update_blocks = self.subtensor.blocks_since_last_update(
-                    self.netuid, validator_uid
-                )
-
-                bt.logging.debug(
-                    f"Subtensor head={current_block} validator_uid={validator_uid}"
-                )
-                return last_update_blocks
+                chain = getattr(self._subtensor_guard, "chain_adapter", None) or self.subtensor
+                return chain.blocks_since_last_update(self.netuid, validator_uid)
 
             return await self._subtensor_guard.run(_get_validator_info)
 
@@ -258,16 +253,34 @@ class WeightManager:
 
             return (
                 session.query(MinerInfo)
-                .filter(MinerInfo.hotkey.in_(active_hotkeys))
+                .filter(MinerInfo.hotkey.in_(active_hotkeys), MinerInfo.deleted_at.is_(None))
                 .all()
             )
 
     async def _submit_miners_weights(self, miners: List[MinerInfo], current_block: int):
-        """Submit weights for the given miners."""
+        """Submit weights and persist the result after chain confirmation."""
+        uids, weights, record_ids = await asyncio.to_thread(self._prepare_weights, miners)
+        if not uids or not any(weight > 0 for weight in weights):
+            bt.logging.warning("⚠️ Skip weight submission | reason=no_positive_weights")
+            return
+        if not await self._submit_weights_to_chain(uids, weights):
+            bt.logging.warning("⚠️ Weight submission failed | retry_next_cycle")
+            return
+
+        await asyncio.to_thread(self._mark_weights_applied, record_ids)
+        bt.logging.info(f"✅ Weights submitted | miners={len(record_ids)} block={current_block}")
+
+    def _mark_weights_applied(self, record_ids: List[int]) -> None:
+        with self.db_manager.get_session() as session:
+            self.db_manager.mark_weights_applied(session, record_ids, apply_remark="success")
+
+    def _prepare_weights(self, miners: List[MinerInfo]):
         with self.db_manager.get_session() as session:
             uids = []
             weights = []
-            weight_records_to_update = []
+            weight_record_ids = []
+
+            hotkeys = [miner.hotkey for miner in miners]
 
             # Batch load all latest weights for all miners in one query
             # Find latest weight record for each hotkey
@@ -276,7 +289,7 @@ class WeightManager:
                     NetworkWeight.hotkey,
                     func.max(NetworkWeight.created_at).label("max_created"),
                 )
-                .filter(NetworkWeight.deleted_at.is_(None))
+                .filter(NetworkWeight.deleted_at.is_(None), NetworkWeight.hotkey.in_(hotkeys))
                 .group_by(NetworkWeight.hotkey)
                 .subquery()
             )
@@ -290,6 +303,7 @@ class WeightManager:
                     & (NetworkWeight.created_at == subq.c.max_created),
                 )
                 .filter(NetworkWeight.deleted_at.is_(None))
+                .order_by(NetworkWeight.id)
                 .all()
             )
 
@@ -310,7 +324,7 @@ class WeightManager:
                         weights.append(
                             0.0 if not miner.is_online else latest_weight.weight_value
                         )
-                        weight_records_to_update.append(latest_weight)
+                        weight_record_ids.append(latest_weight.id)
                     else:
                         skipped_no_uid.append(miner.hotkey)
                 else:
@@ -327,36 +341,7 @@ class WeightManager:
                 if skipped_no_weight:
                     bt.logging.debug(f"Skipped (no weight): {skipped_no_weight[:3]}...")
 
-            if uids:
-
-                # Skip SDK call when all weights are zero
-                has_positive_weight = any((w or 0.0) > 0.0 for w in weights)
-                if not has_positive_weight:
-                    bt.logging.warning(
-                        "⚠️ Skip weight submission | reason=all_zero_weights"
-                    )
-                    return
-
-                success = await self._submit_weights_to_chain(uids, weights)
-
-                if success:
-
-                    with self.db_manager.get_session() as update_session:
-                        effective_iso = datetime.now(timezone.utc).isoformat()
-                        for weight_record in weight_records_to_update:
-                            self.db_manager.mark_weight_applied(
-                                session=update_session,
-                                weight_record_id=weight_record.id,
-                                apply_remark="success",
-                            )
-
-                    bt.logging.info(
-                        f"✅ Weights submitted | miners={len(weight_records_to_update)} block={current_block}"
-                    )
-                else:
-                    bt.logging.warning("⚠️ Weight submission failed | retry_next_cycle")
-            else:
-                bt.logging.warning("⚠️ No valid weights to submit")
+        return uids, weights, weight_record_ids
 
     def _get_uid_for_hotkey(self, hotkey: str) -> Optional[int]:
         """Get UID for a given hotkey from cached metagraph snapshot."""
@@ -380,16 +365,22 @@ class WeightManager:
                 uids_array, weights_array
             )
 
-            result, msg = await self._subtensor_guard.run(
-                lambda: self.subtensor.set_weights(
-                    wallet=self.wallet,
-                    netuid=self.netuid,
-                    uids=uint_uids,
-                    weights=uint_weights,
-                    wait_for_inclusion=False,
-                    wait_for_finalization=False,
+            if not uint_uids:
+                return False
+            chain_adapter = getattr(self._subtensor_guard, "chain_adapter", None)
+            if chain_adapter is not None and not hasattr(self.subtensor, "set_weights"):
+                submit = lambda: chain_adapter.set_weights(
+                    wallet=self.wallet, netuid=self.netuid,
+                    uids=uint_uids, weights=uint_weights,
+                    wait_for_inclusion=True, wait_for_finalization=True,
                 )
-            )
+            else:
+                submit = lambda: self.subtensor.set_weights(
+                    wallet=self.wallet, netuid=self.netuid,
+                    uids=uint_uids, weights=uint_weights,
+                    wait_for_inclusion=True, wait_for_finalization=True,
+                )
+            result, msg = await self._subtensor_guard.run(submit)
 
             if result:
                 bt.logging.info(
@@ -479,7 +470,7 @@ class WeightManager:
 
             active_miners = (
                 session.query(MinerInfo)
-                .filter(MinerInfo.hotkey.in_(active_hotkeys))
+                .filter(MinerInfo.hotkey.in_(active_hotkeys), MinerInfo.deleted_at.is_(None))
                 .all()
             )
 
@@ -558,6 +549,7 @@ class WeightManager:
                 f"Save pending weights | total_in_metagraph={len(weights)} "
                 f"online_with_weights={online_count} offline_zero_weight={offline_count}"
             )
+            by_hotkey = {m.hotkey: m for m in active_miners}
             for miner_data in miner_scores:
                 m_hotkey = miner_data["hotkey"]
                 weight = weights.get(m_hotkey, 0.0)
@@ -572,7 +564,9 @@ class WeightManager:
                     scores=miner_data["score_details"],
                     calculation_remark=detail_json,
                     is_applied=False,
+                    batch_miner=by_hotkey[m_hotkey],
                 )
+            session.commit()
 
             out["workerScores"] = []  # No worker performance scores in lease-only mode
             out["minerScores"] = miner_scores_payload
@@ -653,7 +647,8 @@ class WeightManager:
 
             # Sum all worker lease scores (no limit, no normalization)
             total_lease_score = sum(
-                worker.lease_score or 0.0 for worker in workers
+                worker.lease_score for worker in workers
+                if worker.lease_score and math.isfinite(worker.lease_score) and worker.lease_score > 0
             )
             worker_count = len(workers)
 
@@ -679,29 +674,11 @@ class WeightManager:
 
         scores = [float(data.get("score") or 0.0) for data in miner_scores]
 
-        max_score = max(scores) if scores else 0.0
-        if max_score <= 0.0:
-            bt.logging.warning("⚠️ Skip weight calc | reason=zero_scores")
+        positive = [value if math.isfinite(value) and value > 0 else 0.0 for value in scores]
+        total = sum(positive)
+        if not total:
             return {}
-
-        total_score = sum(scores)
-
-        weights = {}
-        for i, data in enumerate(miner_scores):
-            if total_score > 0:
-                weight = scores[i] / total_score
-            else:
-                weight = 1.0 / len(miner_scores)
-
-            weight = max(0, min(1, weight))
-            weights[data["hotkey"]] = weight
-
-        total_weight = sum(weights.values())
-        if total_weight > 0:
-            for hotkey in weights:
-                weights[hotkey] /= total_weight
-
-        return weights
+        return {row["hotkey"]: value / total for row, value in zip(miner_scores, positive)}
 
     def get_weight_status(self) -> Dict[str, Any]:
         """Get weight management status"""

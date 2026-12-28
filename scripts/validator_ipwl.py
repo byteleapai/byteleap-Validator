@@ -22,11 +22,17 @@ import socket
 import struct
 import subprocess
 import sys
+from pathlib import Path
 import threading
 import time
 from typing import Iterable, List, Optional, Set, Tuple
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
 import bittensor as bt
+
+from neurons.shared.bittensor_compat import supports_legacy_metagraph
+from neurons.shared.chain_adapter import ChainAdapter
 
 DRY_RUN = False
 
@@ -187,6 +193,9 @@ def _ip_from_axon(axon: object) -> Optional[str]:
 
 def _load_metagraph(network: str, netuid: int):
     bt.logging.info(f"Connect | network={network} netuid={netuid}")
+    if not supports_legacy_metagraph():
+        adapter = ChainAdapter(network=network)
+        return adapter, adapter.metagraph_snapshot(netuid)
     subtensor = bt.Subtensor(network=network)
     mg = bt.Metagraph(netuid=netuid, subtensor=subtensor)
     try:
